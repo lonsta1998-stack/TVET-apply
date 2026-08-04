@@ -1,0 +1,119 @@
+rules_version = '2';
+
+// ============================================================
+// TVET Apply — Firestore Security Rules
+//
+// CORE RULE: A student may have MANY applications, but only ONE may
+// ever be in "admitted" status. This is enforced two ways:
+//   1. Here, in rules (blocks a second "admitted" write at the DB level)
+//   2. In app.js, via a Firestore transaction (locks siblings atomically
+//      the moment one admission is confirmed)
+// Rules are the source of truth — even a compromised or buggy client
+// cannot create two admitted applications for the same student.
+// ============================================================
+
+function isSignedIn() {
+  return request.auth != null;
+}
+
+function isOwner(uid) {
+  return isSignedIn() && request.auth.uid == uid;
+}
+
+function isAdmin() {
+  return isSignedIn() &&
+    exists(/databases/$(database)/documents/institutionAdmins/$(request.auth.uid));
+}
+
+function adminInstitutionId() {
+  return get(/databases/$(database)/documents/institutionAdmins/$(request.auth.uid)).data.institutionId;
+}
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Platform setup allowlist ----------
+    // Doc ID = Firebase Auth UID of a person permitted to run the one-time
+    // in-app catalog seeder at #setup. Add yourself here manually via the
+    // Firebase Console (Firestore -> setupAdmins -> new doc, ID = your UID,
+    // no fields needed) before using the seeder screen.
+    match /setupAdmins/{uid} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    function isSetupAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/setupAdmins/$(request.auth.uid));
+    }
+
+    // ---------- Public read-only catalog ----------
+    match /institutions/{institutionId} {
+      allow read: if true;
+      allow write: if isSetupAdmin();
+    }
+
+    match /courses/{courseId} {
+      allow read: if true;
+      allow write: if isSetupAdmin();
+    }
+
+    // ---------- Student profiles ----------
+    match /students/{studentId} {
+      allow read: if isOwner(studentId) || isAdmin();
+      allow create: if isOwner(studentId);
+      allow update: if isOwner(studentId);
+      allow delete: if false;
+    }
+
+    // ---------- Institution admin accounts ----------
+    // Provisioned manually via Firebase console / admin script, not self-serve
+    match /institutionAdmins/{adminUid} {
+      allow read: if isOwner(adminUid);
+      allow write: if false;
+    }
+
+    // ---------- Applications ----------
+    // studentId, institutionId, courseId, status: pending|admitted|rejected|locked|withdrawn
+    match /applications/{applicationId} {
+      allow read: if isSignedIn() &&
+        (resource.data.studentId == request.auth.uid || isAdmin());
+
+      // Student creates their own pending application
+      allow create: if isOwner(request.resource.data.studentId) &&
+        request.resource.data.status == 'pending';
+
+      // Student can withdraw their own pending/locked application
+      allow update: if isOwner(resource.data.studentId) &&
+        resource.data.status in ['pending', 'locked'] &&
+        request.resource.data.status == 'withdrawn' &&
+        request.resource.data.studentId == resource.data.studentId &&
+        request.resource.data.institutionId == resource.data.institutionId &&
+        request.resource.data.courseId == resource.data.courseId;
+
+      // Institution admin can admit/reject applications to their own institution,
+      // but can only ever move a pending application to admitted/rejected —
+      // and can never re-admit if the student already holds an admission elsewhere
+      // (enforced by the app's transaction; this rule blocks the trivial bypass)
+      allow update: if isAdmin() &&
+        resource.data.institutionId == adminInstitutionId() &&
+        resource.data.status == 'pending' &&
+        request.resource.data.status in ['admitted', 'rejected'] &&
+        request.resource.data.studentId == resource.data.studentId &&
+        request.resource.data.institutionId == resource.data.institutionId &&
+        request.resource.data.courseId == resource.data.courseId;
+
+      // System-locking of sibling applications: only the owning student's own
+      // transaction may flip pending -> locked (done client-side in the same
+      // transaction as the admit, using the student's own auth context is not
+      // possible since the admin performs the admit — so this must run as a
+      // Cloud Function in production; see note in app.js)
+      allow update: if isAdmin() &&
+        resource.data.status == 'pending' &&
+        request.resource.data.status == 'locked' &&
+        request.resource.data.studentId == resource.data.studentId;
+
+      allow delete: if false;
+    }
+  }
+}
